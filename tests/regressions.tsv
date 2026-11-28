@@ -410,3 +410,4 @@ tests/ui/typed-values.js	#1013	hub and sharing JSON renderers interpolated numer
 crates/kiri/src/usb/helper.rs	#1013	macOS USB helper staged signed binaries through $TMPDIR instead of a root-owned staging file verified before codesign
 crates/kiri-win/src/update.rs	#1013	Windows MSI updater staged in %TEMP% and lacked WinVerifyTrust Authenticode / Ed25519 signature verification before silent msiexec
 crates/kiri/src/diag/redact.rs	#994	kiri diag did not redact JSON secret values truncated before their closing quote at end of text
+tests/ui/builds-log-keeps-place.js	#1007	an open step's log in the Builds view went back to its top each time the view was drawn again, every second or two
