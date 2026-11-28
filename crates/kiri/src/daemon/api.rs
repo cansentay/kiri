@@ -596,22 +596,110 @@ pub(super) fn filters(req: &Request, known: &[&str]) -> Result<Filters, Error> {
     Ok(f)
 }
 
-/// Docker's reference filter: `alpine`, `alpine:3`, `library/*`, `*:latest`.
-/// A colon followed by a `/` is a registry's port (`localhost:5000/app`),
-/// not a tag, in the pattern and in the name alike.
+/// Docker's reference filter (`reference.FamiliarMatch`): the pattern is
+/// Go's `path.Match`, tried on the name and on its repository alone, so
+/// `alpine`, `alpine:3.?`, `busy*:*libc`, `*/*` and `ghcr.io/*/*` match as in
+/// Docker. A colon followed by a `/` is a registry's port
+/// (`localhost:5000/app`), not a tag; a name without a tag is its `:latest`.
 pub(super) fn reference_matches(pattern: &str, name: &str) -> bool {
-    fn tagged(s: &str) -> Option<(&str, &str)> {
-        s.rsplit_once(':').filter(|(_, t)| !t.contains('/'))
-    }
-    let (repo, tag) = tagged(name).unwrap_or((name, "latest"));
-    let glob = |p: &str, s: &str| match p.split_once('*') {
-        Some((a, b)) => s.len() >= a.len() + b.len() && s.starts_with(a) && s.ends_with(b),
-        None => p == s,
+    let repo = match name.split_once('@') {
+        Some((repo, _)) => repo,
+        None => name.rsplit_once(':').filter(|(_, t)| !t.contains('/')).map_or(name, |(r, _)| r),
     };
-    match tagged(pattern) {
-        Some((p, t)) => glob(p, repo) && glob(t, tag),
-        None => glob(pattern, repo) || glob(pattern, name),
+    let full = if repo == name { format!("{name}:latest") } else { name.to_owned() };
+    path_match(pattern, &full) || path_match(pattern, repo)
+}
+
+/// Go's `path.Match`: `*` is any run of characters but `/`, `?` any one but
+/// `/`, `[...]` one of a class (`[^...]` one not in it, `a-z` a range), and
+/// `\` takes the next character as it is. A malformed pattern matches
+/// nothing.
+fn path_match(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut p, mut s) = (&pattern[..], &name[..]);
+    while !p.is_empty() {
+        let star = p[0] == '*';
+        while p.first() == Some(&'*') {
+            p = &p[1..];
+        }
+        // A chunk runs to the next `*` outside a class.
+        let (mut end, mut class) = (0, false);
+        while end < p.len() && (class || p[end] != '*') {
+            match p[end] {
+                '\\' => end += 1,
+                '[' => class = true,
+                ']' => class = false,
+                _ => {}
+            }
+            end += 1;
+        }
+        let (chunk, rest) = p.split_at(end.min(p.len()));
+        p = rest;
+        if star && chunk.is_empty() {
+            return !s.contains(&'/');
+        }
+        // As Go: the first place the chunk fits (the last chunk only at the
+        // end), a `*` before it skipping ahead but never past a `/`.
+        let reach = if star { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { 0 };
+        match (0..=reach).find_map(|i| match_chunk(chunk, &s[i..]).filter(|left| left.is_empty() || !p.is_empty())) {
+            Some(left) => s = left,
+            None => return false,
+        }
     }
+    s.is_empty()
+}
+
+/// What is left of `s` once `chunk` (no `*`) matches its start.
+fn match_chunk<'a>(mut chunk: &[char], mut s: &'a [char]) -> Option<&'a [char]> {
+    while let Some((&c, rest)) = chunk.split_first() {
+        let (&got, left) = s.split_first()?;
+        chunk = rest;
+        let ok = match c {
+            '?' => got != '/',
+            '\\' => {
+                let (&want, rest) = chunk.split_first()?;
+                chunk = rest;
+                got == want
+            }
+            '[' => {
+                let negated = chunk.first() == Some(&'^');
+                if negated {
+                    chunk = &chunk[1..];
+                }
+                let mut found = false;
+                loop {
+                    let lo = class_char(&mut chunk)?;
+                    let hi = if chunk.first() == Some(&'-') {
+                        chunk = &chunk[1..];
+                        class_char(&mut chunk)?
+                    } else {
+                        lo
+                    };
+                    found |= (lo..=hi).contains(&got);
+                    if chunk.first() == Some(&']') {
+                        chunk = &chunk[1..];
+                        break;
+                    }
+                }
+                found != negated
+            }
+            c => got == c,
+        };
+        if !ok {
+            return None;
+        }
+        s = left;
+    }
+    Some(s)
+}
+
+/// One character of a class, `\` taking the next as it is; the class must
+/// go on to its `]`.
+fn class_char(chunk: &mut &[char]) -> Option<char> {
+    let (&c, rest) = chunk.split_first().filter(|(c, _)| !matches!(c, '-' | ']'))?;
+    let (c, rest) = if c == '\\' { rest.split_first().map(|(&c, r)| (c, r))? } else { (c, rest) };
+    *chunk = rest;
+    (!rest.is_empty()).then_some(c)
 }
 
 pub(super) fn image_config_json(engine: &Engine, digest: &str) -> Value {
@@ -7255,6 +7343,53 @@ mod tests {
         assert!(reference_matches("localhost:5000/app:latest", "localhost:5000/app"));
         assert!(reference_matches("localhost:5000/app", "localhost:5000/app"));
         assert!(!reference_matches("localhost:5000/app:2", "localhost:5000/app"));
+    }
+
+    /// Docker matches a `reference` value with Go's `path.Match`, against the
+    /// name and against its repository: any number of `*` and `?`, neither
+    /// going past a `/`, and classes (`docker images --filter reference='*/*'`).
+    #[test]
+    fn reference_filter_is_a_path_pattern_like_docker() {
+        let names = ["alpine:3.20", "alpine:latest", "bitnami/redis:7", "bitnami/redis:latest", "ghcr.io/o/app:v1", "localhost:5000/team/app:1"];
+        let listed = |pattern: &str| -> Vec<&str> { names.iter().copied().filter(|n| reference_matches(pattern, n)).collect() };
+        assert_eq!(listed("*/*"), ["bitnami/redis:7", "bitnami/redis:latest"]);
+        assert_eq!(listed("*/r*"), ["bitnami/redis:7", "bitnami/redis:latest"]);
+        assert_eq!(listed("*/*:7"), ["bitnami/redis:7"]);
+        assert_eq!(listed("*/*/*"), ["ghcr.io/o/app:v1", "localhost:5000/team/app:1"]);
+        assert_eq!(listed("ghcr.io/*/*"), ["ghcr.io/o/app:v1"]);
+        assert_eq!(listed("localhost:5000/*/app"), ["localhost:5000/team/app:1"]);
+        assert_eq!(listed("*:latest"), ["alpine:latest"]);
+        assert_eq!(listed("alpine:3.2?"), ["alpine:3.20"]);
+        assert_eq!(listed("[ab]*"), ["alpine:3.20", "alpine:latest"]);
+        // An image pulled by digest is named by its repository too.
+        assert!(reference_matches("alpine", &format!("alpine@sha256:{}", "a".repeat(64))));
+    }
+
+    /// Go's own cases (path/match_test.go); a malformed pattern matches nothing.
+    #[test]
+    fn path_match_is_gos() {
+        for (pattern, name, want) in [
+            ("a*/b", "abc/b", true),
+            ("a*/b", "a/c/b", false),
+            ("a*b*c*d*e*/f", "axbxcxdxexxx/f", true),
+            ("a*b*c*d*e*/f", "axbxcxdxe/xxx/f", false),
+            ("a*b?c*x", "abxbbxdbxebxczzx", true),
+            ("a*b?c*x", "abxbbxdbxebxczzy", false),
+            ("ab[b-d]", "abc", true),
+            ("ab[^b-d]", "abc", false),
+            ("a\\*b", "a*b", true),
+            ("a\\*b", "ab", false),
+            ("a?b", "a/b", false),
+            ("[\\]a]", "]", true),
+            ("[x\\-]", "-", true),
+            ("*x", "xxx", true),
+            ("[]a]", "]", false),
+            ("[x-]", "x", false),
+            ("a[", "a", false),
+            ("\\", "a", false),
+        ] {
+            assert_eq!(super::path_match(pattern, name), want, "{pattern:?} {name:?}");
+        }
     }
 
     /// Reads a socket as `forward_stdin` does, reporting each read's length.
